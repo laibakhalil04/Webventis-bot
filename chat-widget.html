@@ -1,0 +1,73 @@
+<!-- FILE: chat-widget.html -->
+<!DOCTYPE html>
+<html>
+<head>
+  <title>Webventis - AI Assistant</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="main-box">
+  <h1>Webventis - AI Assistant</h1>
+  <p class="subtitle">SEO | Web Development | Mobile App | Graphic Design | Marketing | Product Sourcing</p>
+
+  <div id="chat-box">
+    <div class="bot-msg">Hello! I am Webventis AI Assistant. How can I help you?</div>
+  </div>
+
+  <div class="input-area">
+    <button class="plus-btn">+</button>
+    <input id="user-input" placeholder="Describe your request or enter @ to select a quick option." />
+    <button class="send-btn" onclick="send()">↑</button>
+  </div>
+
+  <div class="quick-btns">
+    <button onclick="quick('Search Service')">Search Service</button>
+    <button onclick="quick('Check Package Price')">Check Package Price</button>
+    <button onclick="quick('Book Free Consultation')">Book Free Consultation</button>
+    <button onclick="quick('Product Sourcing price')">Product Sourcing</button>
+    <button onclick="quick('SEO price')">SEO Price</button>
+    <button onclick="quick('Mobile App price')">Mobile App Price</button>
+  </div>
+</div>
+
+<script>
+let chatHistory = [];
+
+function send() {
+  let input = document.getElementById("user-input");
+  let msg = input.value;
+  if (msg.trim() === "") return;
+  addMsg(msg, "user-msg");
+  input.value = "";
+
+  chatHistory.push({role: "user", text: msg});
+
+  fetch("/chat", {
+    method: "POST",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({message: msg, history: chatHistory})
+  })
+  .then(res => res.json())
+  .then(data => { 
+    addMsg(data.reply, "bot-msg");
+    chatHistory.push({role: "model", text: data.reply});
+  });
+}
+function quick(text) {
+  document.getElementById("user-input").value = text;
+  send();
+}
+function addMsg(text, cls) {
+  let box = document.getElementById("chat-box");
+  let div = document.createElement("div");
+  div.className = cls;
+  div.innerText = text;
+  box.appendChild(div);
+  box.scrollTop = box.scrollHeight;
+}
+document.getElementById("user-input").addEventListener("keypress", function(e){
+  if (e.key === "Enter") send();
+});
+</script>
+</body>
+</html>
