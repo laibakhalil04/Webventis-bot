@@ -1,203 +1,354 @@
-from flask import Flask, request, jsonify, send_file
-import requests, re, os
+# ============================================================
+# Webventis AI Assistant
+#
+#   knowledge.md  -> everything the bot knows (edit this to "train" it)
+#   prompt.txt    -> how the bot behaves (tone, rules, sales style)
+#   app.py        -> web server: chat, booking flow, photo upload, leads
+#
+# Flow: visitor message -> app.py -> Gemini (prompt.txt + knowledge.md) -> reply + buttons
+# ============================================================
+import base64
+import csv
+import datetime
+import hmac
+import io
+import json
+import logging
+import os
+import re
+import sqlite3
+import threading
+import time
+import uuid
+
+import requests
+from dotenv import load_dotenv
+from flask import Flask, Response, jsonify, request, send_file
+
+load_dotenv()  # reads .env (secret key lives there - NEVER share or upload it)
+
+# ---------------- Configuration ----------------
+BASE = os.path.dirname(os.path.abspath(__file__))
+API_KEY = os.getenv("GEMINI_API_KEY", "")
+MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
+WHATSAPP_LINK = os.getenv("WHATSAPP_LINK", "https://wa.me/923001234567")
+ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "")
+DB_PATH = os.getenv("DB_PATH", os.path.join(BASE, "leads.db"))
+
+MAX_MESSAGE_LEN = 1000            # characters per visitor message
+MAX_IMAGE_BYTES = 4 * 1024 * 1024  # 4 MB
+SESSION_TTL = 60 * 60 * 6         # forget idle visitors after 6 hours
+MAX_SESSIONS = 5000               # hard cap so memory can never grow forever
+RATE_LIMIT = 30                   # max requests ...
+RATE_WINDOW = 60                  # ... per IP per this many seconds
+HISTORY_TURNS = 12                # messages sent to Gemini for context
+
+DEFAULT_BUTTONS = ["View services", "Check prices", "Book free consultation", "Talk to team"]
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+log = logging.getLogger("webventis")
+
+if not API_KEY:
+    log.warning("GEMINI_API_KEY is missing - the bot will answer with the fallback message only. Check your .env file.")
+if not ADMIN_PASSWORD:
+    log.warning("ADMIN_PASSWORD is not set - the /leads page is disabled until you set it.")
 
 app = Flask(__name__)
-# GEMINI_API_KEY = "API KEY"
+app.config["MAX_CONTENT_LENGTH"] = MAX_IMAGE_BYTES + 512 * 1024
 
-POLICY_REFUND = "100% refund before project starts, 50% refund after work starts, no refund after project is complete."
-POLICY_PAYMENT = "50% Advance first, 50% after project completion. Payment via JazzCash, EasyPaisa, Bank Transfer."
-POLICY_PRIVACY = "Your Name and Number will stay only with Webventis team, we never share your data with any 3rd party."
-POLICY_DELIVERY = "Website 5-7 Days, E-Commerce 10-14 Days, Mobile App 20-30 Days, SEO Results in 2-3 Months."
-POLICY_WORKING = "Monday to Saturday, 10 AM to 7 PM. Sunday Off. You can message on WhatsApp 24/7."
-POLICY_REVISION = "2 Free Revisions in every project, after that $10 per revision."
-ABOUT_TEXT = "Webventis is a digital agency. We build Websites, Mobile Apps, and grow businesses with SEO and Social Media."
-LOCATION_TEXT = "We work online worldwide. You can contact us on WhatsApp anytime."
-CONTACT_TEXT = "You can message us here on chat or on WhatsApp. Our team replies within 24 hours."
-DISCOUNT_TEXT = "Yes! First-time customers get 10% OFF on Website package. Book now to claim it."
-PORTFOLIO_TEXT = "We have built 50+ Websites, E-Commerce Stores and Apps. Share your business idea, we will show you similar samples."
 
-state = {"step": "normal", "service": "", "name": "", "booked": []}
+# ---------------- Prompt + knowledge (re-read on every request) ----------------
+def read_file(name):
+    with open(os.path.join(BASE, name), encoding="utf-8") as f:
+        return f.read()
 
+
+def build_system_prompt():
+    # Re-read each time, so editing knowledge.md works without restarting the server.
+    return read_file("prompt.txt").replace("{knowledge}", read_file("knowledge.md"))
+
+
+# ---------------- Leads database (SQLite) ----------------
+db_lock = threading.Lock()
+
+
+def init_db():
+    with db_lock, sqlite3.connect(DB_PATH) as db:
+        db.execute("""CREATE TABLE IF NOT EXISTS leads(
+            id INTEGER PRIMARY KEY AUTOINCREMENT, created TEXT, name TEXT,
+            phone TEXT, service TEXT, status TEXT DEFAULT 'new')""")
+
+
+def save_lead(name, phone, service):
+    with db_lock, sqlite3.connect(DB_PATH) as db:
+        db.execute("INSERT INTO leads(created,name,phone,service) VALUES(?,?,?,?)",
+                   (datetime.datetime.now().strftime("%Y-%m-%d %H:%M"), name, phone, service))
+    log.info("LEAD SAVED: %s | %s | %s", name, phone, service)
+    # TODO (later): send the team a WhatsApp / email alert here
+
+
+def fetch_leads():
+    with db_lock, sqlite3.connect(DB_PATH) as db:
+        return db.execute(
+            "SELECT created,name,phone,service,status FROM leads ORDER BY id DESC").fetchall()
+
+
+init_db()
+
+
+# ---------------- Sessions: one per visitor (kept in memory) ----------------
+# Run gunicorn with --workers 1 (see Procfile) so every visitor keeps the same session.
+SESSIONS = {}
+sessions_lock = threading.Lock()
+
+
+def get_session(sid):
+    now = time.time()
+    with sessions_lock:
+        if len(SESSIONS) > MAX_SESSIONS:  # drop expired sessions first, then the oldest
+            for k in [k for k, v in SESSIONS.items() if now - v["seen"] > SESSION_TTL]:
+                SESSIONS.pop(k, None)
+            while len(SESSIONS) > MAX_SESSIONS:
+                SESSIONS.pop(min(SESSIONS, key=lambda k: SESSIONS[k]["seen"]), None)
+        s = SESSIONS.setdefault(sid, {"history": [], "step": "chat", "service": "", "name": "", "seen": now})
+        s["seen"] = now
+        return s
+
+
+# ---------------- Simple abuse protection ----------------
+HITS = {}
+hits_lock = threading.Lock()
+
+
+def rate_limited():
+    ip = (request.headers.get("X-Forwarded-For", request.remote_addr) or "?").split(",")[0].strip()
+    now = time.time()
+    with hits_lock:
+        recent = [t for t in HITS.get(ip, []) if now - t < RATE_WINDOW]
+        recent.append(now)
+        HITS[ip] = recent
+        if len(HITS) > 10000:  # keep this table small too
+            for k in [k for k, v in HITS.items() if not v or now - v[-1] > RATE_WINDOW]:
+                HITS.pop(k, None)
+        return len(recent) > RATE_LIMIT
+
+
+# ---------------- Talking to Gemini ----------------
+def call_gemini(history, user_text, image_part=None):
+    parts = [{"text": user_text}] + ([image_part] if image_part else [])
+    body = {
+        "system_instruction": {"parts": [{"text": build_system_prompt()}]},
+        "contents": history[-HISTORY_TURNS:] + [{"role": "user", "parts": parts}],
+        "generationConfig": {"temperature": 0.4, "maxOutputTokens": 600,
+                             "responseMimeType": "application/json"},
+    }
+    r = requests.post(
+        f"https://generativelanguage.googleapis.com/v1beta/models/{MODEL}:generateContent",
+        headers={"x-goog-api-key": API_KEY}, json=body, timeout=25)
+    r.raise_for_status()
+    text = r.json()["candidates"][0]["content"]["parts"][0]["text"]
+    text = re.sub(r"^```(?:json)?|```$", "", text.strip()).strip()
+    return json.loads(text)
+
+
+def fallback_reply():
+    # Only used when the AI is down. Still helpful, never "I did not understand".
+    return {"reply": "I'm having a small connection issue, but I can still help! "
+                     "Pick an option below or message our team on WhatsApp: " + WHATSAPP_LINK,
+            "suggestions": DEFAULT_BUTTONS, "intent": "chat", "service": ""}
+
+
+def clean(out):
+    """Make sure the AI answer always has every field the website needs."""
+    if not isinstance(out, dict) or not str(out.get("reply", "")).strip():
+        return fallback_reply()
+    out["reply"] = str(out["reply"]).strip()
+    sugg = out.get("suggestions")
+    out["suggestions"] = [str(x)[:40] for x in sugg][:4] if isinstance(sugg, list) and sugg else DEFAULT_BUTTONS
+    if out.get("intent") not in ("chat", "book", "handoff"):
+        out["intent"] = "chat"
+    out["service"] = str(out.get("service") or "")[:60]
+    return out
+
+
+def answer(s, msg, image_part=None):
+    try:
+        out = clean(call_gemini(s["history"], msg, image_part))
+    except Exception as e:
+        log.error("AI ERROR: %r", e)
+        out = fallback_reply()
+    if out["service"]:
+        s["service"] = out["service"]
+    s["history"] += [{"role": "user", "parts": [{"text": msg}]},
+                     {"role": "model", "parts": [{"text": out["reply"]}]}]
+    s["history"] = s["history"][-20:]
+    return out
+
+
+# ---------------- Booking helpers ----------------
+NOT_A_NAME = {"yes", "no", "ok", "okay", "hi", "hello", "hey", "salam", "thanks", "price",
+              "prices", "website", "seo", "app", "help", "cancel", "stop", "book"}
+
+
+def looks_like_name(t):
+    t = t.strip()
+    return (1 <= len(t.split()) <= 4 and len(t) <= 40 and "?" not in t
+            and not re.search(r"\d", t) and t.lower() not in NOT_A_NAME)
+
+
+def valid_phone(t):
+    return 10 <= len(re.sub(r"\D", "", t)) <= 15
+
+
+# ---------------- Pages ----------------
 @app.route("/")
 def home():
-    return send_file("chat-widget.html")
+    # The WhatsApp link comes from .env, so the number is changed in ONE place.
+    html = read_file("chat-widget.html").replace("__WHATSAPP_LINK__", WHATSAPP_LINK)
+    return Response(html, mimetype="text/html")
+
+
 @app.route("/style.css")
 def css():
-    return send_file("style.css")
+    return send_file(os.path.join(BASE, "style.css"))
 
-# ===== NEW - LEADS DASHBOARD =====
+
+@app.route("/health")
+def health():
+    return jsonify({"status": "ok", "ai_key_set": bool(API_KEY), "model": MODEL})
+
+
+def admin_ok():
+    key = request.args.get("key", "")
+    return bool(ADMIN_PASSWORD) and hmac.compare_digest(key.encode(), ADMIN_PASSWORD.encode())
+
+
 @app.route("/leads")
 def show_leads():
-    if not os.path.exists("leads.txt"):
-        return "<h2>No leads yet.</h2><p>Abhi kisi ne booking nahi ki.</p>"
-    with open("leads.txt", "r", encoding="utf-8") as f:
-        lines = f.readlines()
-    html = "<h1>Webventis - Leads</h1><p>Total Leads: " + str(len(lines)) + "</p><hr>"
-    for line in lines:
-        html += "<p>" + line.strip() + "</p>"
-    html += "<hr><a href='/'>Back to Chat</a>"
-    return html
-# ==================================
+    # Password protected:  /leads?key=YOUR_ADMIN_PASSWORD
+    if not admin_ok():
+        return Response("Not allowed.", status=401)
+    rows = fetch_leads()
+    esc = lambda x: str(x).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    html = ("<!DOCTYPE html><meta charset='utf-8'><title>Webventis Leads</title>"
+            "<style>body{font-family:Arial,sans-serif;margin:30px;color:#222}"
+            "table{border-collapse:collapse;width:100%}th,td{border:1px solid #ddd;padding:8px;text-align:left}"
+            "th{background:#6C5CE7;color:#fff}tr:nth-child(even){background:#f8f8fb}</style>"
+            f"<h1>Webventis - Leads</h1><p>Total: {len(rows)} &middot; "
+            f"<a href='/leads.csv?key={esc(request.args.get('key', ''))}'>Download CSV</a></p>"
+            "<table><tr><th>Date</th><th>Name</th><th>Phone</th><th>Service</th><th>Status</th></tr>")
+    for r in rows:
+        html += "<tr>" + "".join(f"<td>{esc(c)}</td>" for c in r) + "</tr>"
+    return html + "</table><p><a href='/'>Back to chat</a></p>"
 
+
+@app.route("/leads.csv")
+def leads_csv():
+    if not admin_ok():
+        return Response("Not allowed.", status=401)
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    w.writerow(["date", "name", "phone", "service", "status"])
+    w.writerows(fetch_leads())
+    return Response(buf.getvalue(), mimetype="text/csv",
+                    headers={"Content-Disposition": "attachment; filename=webventis_leads.csv"})
+
+
+# ---------------- Chat ----------------
 @app.route("/chat", methods=["POST"])
 def chat():
-    global state
-    user_msg_raw = request.json.get("message", "")
-    user_msg = user_msg_raw.lower().strip()
+    if rate_limited():
+        return jsonify({"reply": "You are sending messages very fast. Please wait a moment and try again.",
+                        "suggestions": DEFAULT_BUTTONS}), 429
 
-    try:
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key={GEMINI_API_KEY}"
-        payload = {"contents": [{"parts": [{"text": "You are Webventis AI Assistant. User: " + user_msg}]}]}
-        res = requests.post(url, json=payload, timeout=15)
-        data = res.json()
-        if "candidates" in data:
-            return jsonify({"reply": data["candidates"][0]["content"]["parts"][0]["text"]})
-    except:
-        pass
+    data = request.get_json(silent=True) or {}
+    sid = str(data.get("session_id") or uuid.uuid4())[:64]
+    msg = str(data.get("message") or "").strip()[:MAX_MESSAGE_LEN]
+    s = get_session(sid)
 
-    if state["step"] == "waiting_name":
-        is_question = "which" in user_msg or "other" in user_msg or "service" in user_msg or "price" in user_msg or "?" in user_msg or "what" in user_msg
-        if is_question:
-            reply = "We provide: 1. Website 2. SEO 3. Mobile App 4. Social Media 5. Email Marketing 6. Product Sourcing. Which one do you want? But first, please share your Name to continue booking."
-            return jsonify({"reply": reply})
-        state["name"] = user_msg_raw
-        state["step"] = "waiting_phone"
-        reply = "Nice to meet you, " + user_msg_raw + "! Now please share your WhatsApp Number."
-        return jsonify({"reply": reply})
+    def reply(out):
+        out["session_id"] = sid
+        return jsonify(out)
 
-    if state["step"] == "waiting_phone":
-        is_question2 = "which" in user_msg or "service" in user_msg or "price" in user_msg or "?" in user_msg
-        if is_question2:
-            reply = "We provide Website, SEO, App, Social Media, Email Marketing. Your booking for " + state["service"] + " is almost done, just share your WhatsApp Number."
-            return jsonify({"reply": reply})
-        number = re.sub(r'[^0-9]', '', user_msg_raw)
-        if len(number) >= 10:
-            with open("leads.txt", "a", encoding="utf-8") as f:
-                f.write("Name: " + state["name"] + " | Phone: " + user_msg_raw + " | Service: " + state["service"] + "\n")
-            state["booked"].append(state["service"])
-            booked_service = state["service"]
-            booked_name = state["name"]
-            state["step"] = "normal"
-            state["service"] = ""
-            reply = "Thank you " + booked_name + "! Your booking for " + booked_service + " is confirmed. Our team will call you on " + user_msg_raw + " within 24 hours. Anything else?"
-            return jsonify({"reply": reply})
-        else:
-            reply = "Please share a correct WhatsApp Number, e.g. 0300-1234567"
-            return jsonify({"reply": reply})
+    if not msg:
+        return reply({"reply": "Hi! How can I help you today?", "suggestions": DEFAULT_BUTTONS})
 
-    if "sourcing" in user_msg or "product" in user_msg:
-        state["service"] = "Product Sourcing"
-        state["step"] = "service_selected"
-        reply = "Product Sourcing - Price depends on product. We find suppliers from China / Alibaba / Local market. Service fee starts from $50. Tell me which product you want to source? Or Type YES to book."
-        return jsonify({"reply": reply})
+    # Cancel only matters while a booking is running
+    if s["step"] != "chat" and msg.lower() in ("cancel", "stop"):
+        s.update(step="chat", name="")
+        return reply({"reply": "No problem, booking cancelled. Is there anything else I can help with?",
+                      "suggestions": DEFAULT_BUTTONS})
 
-    if "price" in user_msg or "package" in user_msg or "cost" in user_msg or "rate" in user_msg or "charges" in user_msg:
-        reply = "All Prices: 1. Website Business - $150, E-Commerce - $400 2. SEO - Basic $50, Standard $120, Premium $250/month 3. Mobile App - $500+ 4. Social Media - $100/month, TikTok $120/month 5. Email Marketing - $80/month 6. Product Sourcing - Starts $50. Which one do you want to book?"
-        return jsonify({"reply": reply})
+    # --- Booking step 1: name ---
+    if s["step"] == "ask_name":
+        if looks_like_name(msg):
+            s["name"], s["step"] = msg, "ask_phone"
+            return reply({"reply": f"Nice to meet you, {msg}! What is your WhatsApp number? (e.g. 0300-1234567)",
+                          "suggestions": ["Cancel"]})
+        out = answer(s, msg)  # it was a question: answer it, then return to the booking
+        out["reply"] += "\n\nTo continue your booking, may I have your name?"
+        out["suggestions"] = ["Cancel"]
+        return reply(out)
 
-    if "who are you" in user_msg or "about" in user_msg or "webventis" in user_msg:
-        reply = ABOUT_TEXT + " Type SERVICES to see all services."
-        return jsonify({"reply": reply})
-    if "where" in user_msg or "located" in user_msg or "location" in user_msg or "address" in user_msg:
-        reply = LOCATION_TEXT
-        return jsonify({"reply": reply})
-    if "discount" in user_msg or "offer" in user_msg or "sale" in user_msg or "cheap" in user_msg:
-        reply = DISCOUNT_TEXT
-        return jsonify({"reply": reply})
-    if "contact" in user_msg or "number" in user_msg or "whatsapp" in user_msg or "call" in user_msg:
-        reply = CONTACT_TEXT
-        return jsonify({"reply": reply})
-    if "portfolio" in user_msg or "sample" in user_msg or "work" in user_msg or "example" in user_msg or "demo" in user_msg:
-        reply = PORTFOLIO_TEXT
-        return jsonify({"reply": reply})
-    if "consultation" in user_msg or "free" in user_msg:
-        reply = "Yes! Free Consultation available. Type YES to book your Free Consultation. Just share your Name."
-        return jsonify({"reply": reply})
+    # --- Booking step 2: phone ---
+    if s["step"] == "ask_phone":
+        if valid_phone(msg):
+            svc = s["service"] or "Free Consultation"
+            save_lead(s["name"], msg, svc)
+            name = s["name"]
+            s.update(step="chat", name="", service="")
+            return reply({"reply": f"Thank you {name}! Your request for {svc} is confirmed. "
+                                   f"Our team will contact you on {msg} within 24 hours. Anything else I can help with?",
+                          "suggestions": ["View services", "Check prices", "Talk to team"]})
+        out = answer(s, msg)
+        out["reply"] += "\n\nWhenever you are ready, please share your WhatsApp number to finish the booking."
+        out["suggestions"] = ["Cancel"]
+        return reply(out)
 
-    if "services" in user_msg or "provide" in user_msg or "what do you do" in user_msg:
-        reply = "We provide: 1. Website Development - $150+ 2. SEO - $50/month+ 3. Mobile App - $500+ 4. Social Media - $100/month 5. Email Marketing - $80/month 6. Product Sourcing - $50+. Which one do you want? Type Website, SEO, App, Social Media or Email."
-        return jsonify({"reply": reply})
+    # --- Normal chat: the AI handles everything ---
+    out = answer(s, msg)
+    if out["intent"] == "book":
+        s["step"] = "ask_name"
+        if "name" not in out["reply"].lower():
+            out["reply"] += "\n\nMay I have your name to start the booking?"
+        out["suggestions"] = ["Cancel"]
+    elif out["intent"] == "handoff":
+        out["reply"] += f"\n\nChat with our team directly: {WHATSAPP_LINK}"
+    return reply(out)
 
-    if "refund" in user_msg or "return" in user_msg:
-        reply = "Webventis Refund Policy: " + POLICY_REFUND
-        return jsonify({"reply": reply})
-    if "payment" in user_msg or "advance" in user_msg or "pay" in user_msg:
-        reply = "Webventis Payment Policy: " + POLICY_PAYMENT
-        return jsonify({"reply": reply})
-    if "privacy" in user_msg or "data" in user_msg or "secure" in user_msg:
-        reply = "Webventis Privacy Policy: " + POLICY_PRIVACY
-        return jsonify({"reply": reply})
-    if "delivery" in user_msg or "kitna time" in user_msg or "duration" in user_msg:
-        reply = "Webventis Delivery Policy: " + POLICY_DELIVERY
-        return jsonify({"reply": reply})
-    if "working" in user_msg or "timing" in user_msg or "open" in user_msg or "office" in user_msg:
-        reply = "Webventis Working Hours: " + POLICY_WORKING
-        return jsonify({"reply": reply})
-    if "revision" in user_msg or "change" in user_msg or "edit" in user_msg:
-        reply = "Webventis Revision Policy: " + POLICY_REVISION
-        return jsonify({"reply": reply})
-    if "policy" in user_msg or "policies" in user_msg:
-        reply = "Webventis Policies: Type - Refund Policy, Payment Policy, Privacy Policy, Delivery Policy, Working Hours, Revision Policy. Which one do you want?"
-        return jsonify({"reply": reply})
 
-    if user_msg in ["bye", "byee", "bye bye", "goodbye", "allah hafiz", "khuda hafiz", "ok bye"]:
-        state["step"] = "normal"
-        state["service"] = ""
-        reply = "Bye Bye! Thanks for chatting with Webventis. Whenever you need a Website, SEO or App, come back again. Have a great day!"
-        return jsonify({"reply": reply})
-    if user_msg in ["thanks", "thank you", "shukria", "great", "nice"]:
-        reply = "You are most welcome! Do you need any other service? Website, SEO, App, Social Media?"
-        return jsonify({"reply": reply})
-    if user_msg in ["no", "nahi", "cancel", "stop"]:
-        state["step"] = "normal"
-        state["service"] = ""
-        reply = "No problem! No booking done. Which other service do you want? Website, SEO, App, Social Media or Email Marketing? Or type BYE to end chat."
-        return jsonify({"reply": reply})
+# ---------------- Photo upload (Product Sourcing) ----------------
+@app.route("/upload-image", methods=["POST"])
+def upload_image():
+    if rate_limited():
+        return jsonify({"reply": "Too many requests. Please wait a moment and try again.",
+                        "suggestions": DEFAULT_BUTTONS}), 429
+    f = request.files.get("image")
+    if not f:
+        return jsonify({"reply": "I did not receive the photo, please send it again.", "suggestions": DEFAULT_BUTTONS})
+    if f.mimetype not in ("image/jpeg", "image/png", "image/webp"):
+        return jsonify({"reply": "Please send a JPG, PNG or WEBP photo.", "suggestions": DEFAULT_BUTTONS})
+    raw = f.read()
+    if len(raw) > MAX_IMAGE_BYTES:
+        return jsonify({"reply": "The photo is too large (max 4 MB). Please send a smaller one.",
+                        "suggestions": DEFAULT_BUTTONS})
+    sid = str(request.form.get("session_id") or uuid.uuid4())[:64]
+    s = get_session(sid)
+    text = (request.form.get("message") or "").strip()[:MAX_MESSAGE_LEN] or "Customer sent this photo."
+    note = ("[The customer attached a photo for PRODUCT SOURCING. Describe what the product is, "
+            "do NOT invent prices or MOQ, ask for quantity / target price / country / branding, "
+            "and say our team will confirm real supplier quotes.] " + text)
+    part = {"inline_data": {"mime_type": f.mimetype, "data": base64.b64encode(raw).decode()}}
+    out = answer(s, note, part)
+    out["session_id"] = sid
+    return jsonify(out)
 
-    if "ecommerce" in user_msg or "e-commerce" in user_msg or "online store" in user_msg or "shop" in user_msg:
-        state["service"] = "Website - E-Commerce"
-        state["step"] = "service_selected"
-        reply = "E-Commerce Website - $400. Includes online payment, product listing, cart. Shall I book? Type YES or NO."
-        return jsonify({"reply": reply})
 
-    if "seo" in user_msg or "search" in user_msg:
-        state["service"] = "SEO"
-        state["step"] = "service_selected"
-        reply = "SEO - 3 Packages: 1. Basic - $50/month 2. Standard - $120/month 3. Premium - $250/month. Which one?"
-    elif "premium" in user_msg or "standard" in user_msg or "basic" in user_msg:
-        state["step"] = "service_selected"
-        reply = "Great! " + user_msg + " package selected for " + state["service"] + ". Shall I book? Type YES."
-    elif "social" in user_msg or "tiktok" in user_msg or "instagram" in user_msg or "facebook" in user_msg:
-        state["service"] = "Social Media"
-        state["step"] = "service_selected"
-        reply = "Social Media - $100/month. TikTok Special - $120/month with 8 Reels. Shall I book? Type YES."
-    elif "email" in user_msg:
-        state["service"] = "Email Marketing"
-        state["step"] = "service_selected"
-        reply = "Email Marketing - $80/month. Shall I book? Type YES."
-    elif "web" in user_msg or "website" in user_msg:
-        state["service"] = "Website"
-        state["step"] = "service_selected"
-        reply = "Website - Business $150, E-Commerce $400. Which one do you want? Type Business or Ecommerce."
-    elif "app" in user_msg or "mobile" in user_msg:
-        state["service"] = "Mobile App"
-        state["step"] = "service_selected"
-        reply = "Mobile App - $500+. Shall I book? Type YES."
-    elif user_msg in ["yes", "ok", "book", "book free consultation"]:
-        if state["step"] == "service_selected":
-            state["step"] = "waiting_name"
-            reply = "Perfect! To book " + state["service"] + ", please share your Name."
-        elif len(state["booked"]) > 0:
-            reply = "You already booked " + ", ".join(state["booked"]) + ". Do you want to book another service? Type Website, SEO, App or Social Media."
-        else:
-            state["step"] = "waiting_name"
-            reply = "Perfect! To book, please share your Name."
-    elif user_msg in ["hello", "hi", "hey", "salam", "assalam"]:
-        reply = "Hello! I am Webventis AI Assistant. How can I help you?"
-    else:
-        reply = "Sorry, I did not understand " + user_msg_raw + ". We offer Website, SEO, App, Social Media and Email Marketing. Which one do you want?"
+@app.errorhandler(413)
+def too_big(_):
+    return jsonify({"reply": "That file is too large. Please send a photo under 4 MB.",
+                    "suggestions": DEFAULT_BUTTONS}), 413
 
-    return jsonify({"reply": reply})
 
 if __name__ == "__main__":
-    app.run(debug=True, port=5000)
+    app.run(debug=False, port=int(os.getenv("PORT", "5000")))
