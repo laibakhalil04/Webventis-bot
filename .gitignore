@@ -1,3 +1,4 @@
 .env
 leads.txt
 __pycache__
+leads.db
