@@ -1,72 +1,186 @@
-<!-- FILE: chat-widget.html -->
 <!DOCTYPE html>
-<html>
+<html lang="en">
 <head>
-  <title>Webventis - AI Assistant</title>
-  <link rel="stylesheet" href="style.css">
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Webventis - AI Assistant</title>
+<link rel="stylesheet" href="/style.css">
+<style>
+/* Thinking Dots Animation */
+.thinking-dots span{
+  display:inline-block;
+  width:8px;height:8px;
+  background:#FF6B9D;
+  border-radius:50%;
+  margin:0 2px;
+  animation: bounce 1.2s infinite;
+}
+.thinking-dots span:nth-child(2){ animation-delay:0.2s; }
+.thinking-dots span:nth-child(3){ animation-delay:0.4s; }
+@keyframes bounce{
+  0%,80%,100%{ transform:translateY(0); opacity:0.4; }
+  40%{ transform:translateY(-6px); opacity:1; }
+}
+</style>
 </head>
-<body>
-<div class="main-box">
-  <h1>Webventis - AI Assistant</h1>
-  <p class="subtitle">SEO | Web Development | Mobile App | Graphic Design | Marketing | Product Sourcing</p>
+<body class="ai-page">
 
-  <div id="chat-box">
-    <div class="bot-msg">Hello! I am Webventis AI Assistant. How can I help you?</div>
-  </div>
-
-  <div class="input-area">
-    <button class="plus-btn">+</button>
-    <input id="user-input" placeholder="Describe your request or enter @ to select a quick option." />
-    <button class="send-btn" onclick="send()">↑</button>
-  </div>
-
-  <div class="quick-btns">
-    <button onclick="quick('Search Service')">Search Service</button>
-    <button onclick="quick('Check Package Price')">Check Package Price</button>
-    <button onclick="quick('Book Free Consultation')">Book Free Consultation</button>
-    <button onclick="quick('Product Sourcing price')">Product Sourcing</button>
-    <button onclick="quick('SEO price')">SEO Price</button>
-    <button onclick="quick('Mobile App price')">Mobile App Price</button>
+<!-- TOP BAR -->
+<div class="topbar">
+  <div class="top-logo">Web<span>ventis</span></div>
+  <div class="top-links">
+    <a href="/">Home</a>
+    <a href="/#pricing">Pricing</a>
   </div>
 </div>
 
+<!-- AI ASSISTANT CENTER -->
+<div class="ai-center">
+  <h1 class="ai-title">AI Assistant</h1>
+
+  <!-- CHAT MESSAGES (upar aayenge) -->
+  <div id="messages" role="log" aria-live="polite"></div>
+
+  <!-- INPUT BOX - CJ jaisa -->
+  <div class="ai-input-box">
+    <div class="ai-input-top">
+      <input id="userInput" placeholder="Describe your request or enter @ to select a quick option." onkeypress="if(event.key==='Enter') sendMsg()" oninput="checkAt(this.value)">
+      <button class="send-btn" onclick="sendMsg()" aria-label="Send message">⬆️</button>
+    </div>
+    <div class="ai-input-bottom">
+      <label for="imgInput" style="cursor:pointer;font-size:22px;" title="Attach photo">+</label>
+      <input type="file" id="imgInput" accept="image/*" style="display:none;" onchange="sendImage()">
+      <span style="color:#999;font-size:13px;">Attach photo for Product Sourcing</span>
+    </div>
+    <!-- @ MENU -->
+    <div id="atMenu" style="display:none;">
+      <button onclick="sendQuick('Website price')">@ Website Price</button>
+      <button onclick="sendQuick('SEO price')">@ SEO Price</button>
+      <button onclick="sendQuick('Mobile App price')">@ App Price</button>
+      <button onclick="sendQuick('Check Package Price')">@ All Prices</button>
+    </div>
+  </div>
+
+  <!-- QUICK OPTIONS - CJ jaisi -->
+  <div class="quick-row">
+    <button onclick="sendQuick('Website price')">📄 Website Recommendation</button>
+    <button onclick="sendQuick('SEO price')">🔍 SEO Recommendation</button>
+    <button onclick="sendQuick('Check Package Price')"> Check Package Price</button>
+    <button onclick="sendQuick('Product sourcing')"> Product Sourcing</button>
+  </div>
+  <div class="quick-row">
+    <button onclick="sendQuick('Book Free Consultation')">💼 Book Free Consultation</button>
+    <button onclick="sendQuick('contact')">📞 Contact Us</button>
+  </div>
+
+  <p class="case-title">Case Recommendation</p>
+  <div class="case-grid">
+    <div class="case-card" onclick="sendQuick('Website price')"><b>E-Commerce Store</b><p>Website $400, 14 Days Delivery</p></div>
+    <div class="case-card" onclick="sendQuick('SEO price')"><b>SEO Growth</b><p>Premium $250/month, 2-3 Months Result</p></div>
+    <div class="case-card" onclick="sendQuick('Mobile App price')"><b>Food App</b><p>App $500+, 20-30 Days Delivery</p></div>
+  </div>
+</div>
+
+<!-- WHATSAPP FLOAT -->
+<a href="__WHATSAPP_LINK__?text=Hello%20Webventis!" target="_blank" rel="noopener" class="whatsapp-float" aria-label="Chat on WhatsApp">💬</a>
+
+<!-- AI ASSISTANT FLOATING BUTTON - Wapis wala -->
+<button id="chatBtn" onclick="openChat()" aria-label="Open AI Assistant">
+  <span class="ai-icon">AI</span>
+  AI Assistant
+</button>
+
 <script>
-let chatHistory = [];
+// ===== Session: one id per visitor, sent with every message =====
+let SID = localStorage.getItem('wv_sid');
+if(!SID){ SID = (crypto.randomUUID ? crypto.randomUUID() : String(Date.now())+Math.random()); localStorage.setItem('wv_sid', SID); }
 
-function send() {
-  let input = document.getElementById("user-input");
-  let msg = input.value;
-  if (msg.trim() === "") return;
-  addMsg(msg, "user-msg");
-  input.value = "";
+const WHATSAPP = "__WHATSAPP_LINK__"; // set WHATSAPP_LINK in .env, not here
 
-  chatHistory.push({role: "user", text: msg});
+function scrollDown(){ let m=document.getElementById('messages'); m.scrollTop=m.scrollHeight; }
+function addBot(t){ let d=document.createElement('div'); d.className='bot'; d.innerText=t; document.getElementById('messages').appendChild(d); scrollDown(); }
+function addUser(t){ let d=document.createElement('div'); d.className='user'; d.innerText=t; document.getElementById('messages').appendChild(d); scrollDown(); }
+function checkAt(v){ document.getElementById('atMenu').style.display = v.includes('@') ? 'flex' : 'none'; }
 
-  fetch("/chat", {
-    method: "POST",
-    headers: {"Content-Type": "application/json"},
-    body: JSON.stringify({message: msg, history: chatHistory})
-  })
-  .then(res => res.json())
-  .then(data => { 
-    addMsg(data.reply, "bot-msg");
-    chatHistory.push({role: "model", text: data.reply});
+// Quick-reply buttons shown under the bot's answer
+function clearSuggestions(){ document.querySelectorAll('.suggest-row').forEach(e=>e.remove()); }
+function addSuggestions(list){
+  clearSuggestions();
+  if(!list || !list.length) return;
+  let row=document.createElement('div'); row.className='suggest-row';
+  list.forEach(label=>{
+    let b=document.createElement('button'); b.innerText=label; b.onclick=()=>sendQuick(label);
+    row.appendChild(b);
   });
+  document.getElementById('messages').appendChild(row); scrollDown();
 }
-function quick(text) {
-  document.getElementById("user-input").value = text;
-  send();
+
+function openChat(){
+  window.scrollTo({top: 0, behavior: 'smooth'});
+  setTimeout(()=>{ document.getElementById('userInput').focus(); }, 500);
 }
-function addMsg(text, cls) {
-  let box = document.getElementById("chat-box");
-  let div = document.createElement("div");
-  div.className = cls;
-  div.innerText = text;
-  box.appendChild(div);
-  box.scrollTop = box.scrollHeight;
+
+function showThinking(){
+  if(document.getElementById('thinking')) return;
+  let d=document.createElement('div'); d.id='thinking'; d.className='bot thinking-dots';
+  d.innerHTML='Thinking... <span></span><span></span><span></span>';
+  document.getElementById('messages').appendChild(d); scrollDown();
 }
-document.getElementById("user-input").addEventListener("keypress", function(e){
-  if (e.key === "Enter") send();
+function hideThinking(){ let t=document.getElementById('thinking'); if(t) t.remove(); }
+
+function showError(){
+  hideThinking();
+  addBot("Sorry, there is a connection problem. Please try again, or message our team on WhatsApp: " + WHATSAPP);
+  addSuggestions(["Try again","Talk to team"]);
+}
+
+// One function for every text message
+let BUSY=false;
+async function send(text){
+  if(BUSY) return; BUSY=true;
+  addUser(text); clearSuggestions(); showThinking();
+  document.getElementById('atMenu').style.display='none';
+  try{
+    let r = await fetch('/chat',{method:'POST',headers:{'Content-Type':'application/json'},
+                                 body:JSON.stringify({message:text, session_id:SID})});
+    if(!r.ok) throw new Error('bad status');
+    let j = await r.json();
+    if(j.session_id){ SID=j.session_id; localStorage.setItem('wv_sid', SID); }
+    hideThinking(); addBot(j.reply); addSuggestions(j.suggestions);
+  }catch(e){ showError(); }
+  BUSY=false;
+}
+function sendQuick(t){ send(t); }
+function sendMsg(){
+  let i=document.getElementById('userInput'); let t=i.value.trim();
+  if(!t) return; i.value=''; send(t);
+}
+
+async function sendImage(){
+  const input=document.getElementById('imgInput');
+  const f=input.files[0];
+  if(!f) return;
+  if(f.size > 4*1024*1024){
+    addBot("That photo is too large (max 4 MB). Please send a smaller one.");
+    input.value=''; return;
+  }
+  let fd=new FormData();
+  fd.append('image',f); fd.append('session_id',SID);
+  fd.append('message', document.getElementById('userInput').value || 'Tell me about this photo');
+  addUser('📷 Photo sent'); clearSuggestions(); showThinking();
+  try{
+    let r=await fetch('/upload-image',{method:'POST',body:fd});
+    let j=await r.json();
+    if(j.session_id){ SID=j.session_id; localStorage.setItem('wv_sid', SID); }
+    hideThinking(); addBot(j.reply); addSuggestions(j.suggestions);
+  }catch(e){ showError(); }
+  input.value='';
+}
+
+// Welcome message when the page opens
+window.addEventListener('load', ()=>{
+  addBot("Hello! I'm the Webventis AI Assistant. I can help with websites, apps, SEO, social media, product sourcing and more. What would you like to do?");
+  addSuggestions(["View services","Check prices","Book free consultation","Product sourcing"]);
 });
 </script>
 </body>
